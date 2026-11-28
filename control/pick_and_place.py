@@ -79,6 +79,9 @@ class PickAndPlace:
 
         return np.degrees(total)
     def _holding(self):
+        attached_fn = getattr(self, "is_attached_fn", None)
+        if callable(attached_fn):
+            return bool(attached_fn())
         w = self.robot.get_gripper_width()
         return self.grip.min_grasp_width <= w <= self.grip.max_grasp_width
 
@@ -108,10 +111,14 @@ class PickAndPlace:
             rrt_lower[active:] = fixed[active:]
             rrt_upper[active:] = fixed[active:]
 
+        layout_attempts = 1 if getattr(
+            self, "layout_validation_mode", False
+        ) else 2
         tr = plan_joint_rrt(
             q0, q1, self.safety.config_ok,
             rrt_lower, rrt_upper,
             self.vmax, self.amax,
+            attempts=layout_attempts,
         )
         self._validate(tr, stage)
         print(f"[PATH DIAG] {stage} | planner=RRT | waypoints={len(tr.q)}", flush=True)
@@ -162,32 +169,46 @@ class PickAndPlace:
         cubes, _ = self.detect_scene()
         return cubes
 
-    def _ik_candidates(self, T, q_ref):
-        ok = self.ik.is_valid or (lambda q: True)
-        yielded = []
+    def _ik_candidates(self, T, q_ref, max_starts=None):
+        # Use a bounded IK search only while validating randomized layouts.
+        original_starts = self.ik.n_starts
+        original_max_iter = self.ik.max_iter
+        if getattr(self, "layout_validation_mode", False):
+            self.ik.n_starts = min(original_starts, 6)
+            self.ik.max_iter = min(original_max_iter, 120)
 
-        # Try the seed-near solution first.
-        fast = self.ik.solve_from(T, q_ref)
-        if fast.converged and fast.sigma_min >= self.ik.sigma_thresh:
-            q = self._nearest_equivalent(fast.q, q_ref)
-            if ok(q):
-                yielded.append(q)
+        if max_starts is not None:
+            self.ik.n_starts = min(self.ik.n_starts, int(max_starts))
+
+        try:
+            ok = self.ik.is_valid or (lambda q: True)
+            yielded = []
+
+            # Try the seed-near solution first.
+            fast = self.ik.solve_from(T, q_ref)
+            if fast.converged and fast.sigma_min >= self.ik.sigma_thresh:
+                q = self._nearest_equivalent(fast.q, q_ref)
+                if ok(q):
+                    yielded.append(q)
+                    yield q
+
+            # Defer multi-start IK until another candidate is requested.
+            candidates = []
+            for sol in self.ik.solve_all(T, q_ref):
+                q = self._nearest_equivalent(sol.q, q_ref)
+                if not ok(q):
+                    continue
+                if any(np.max(np.abs(q - existing)) <= 1e-2
+                       for existing in yielded + candidates):
+                    continue
+                candidates.append(q)
+
+            candidates.sort(key=lambda q: np.linalg.norm(q - q_ref))
+            for q in candidates:
                 yield q
-
-        # Defer multi-start IK until another candidate is requested.
-        candidates = []
-        for sol in self.ik.solve_all(T, q_ref):
-            q = self._nearest_equivalent(sol.q, q_ref)
-            if not ok(q):
-                continue
-            if any(np.max(np.abs(q - existing)) <= 1e-2
-                   for existing in yielded + candidates):
-                continue
-            candidates.append(q)
-
-        candidates.sort(key=lambda q: np.linalg.norm(q - q_ref))
-        for q in candidates:
-            yield q
+        finally:
+            self.ik.n_starts = original_starts
+            self.ik.max_iter = original_max_iter
 
     def _plan_place(self, target_xy, q_start, yaw=0.0):
         Tp = offset_z(
@@ -271,7 +292,11 @@ class PickAndPlace:
         original_ik_valid = self.ik.is_valid
         original_collision_fn = self.safety.collision_fn
 
-        target_check = lambda q: target_collision_fn(q, target_body)
+        # Default to open width for approach and descent. An explicit width
+        # allows collision checking throughout the gripper closing movement.
+        target_check = lambda q, width=self.grip.open_width: (
+            target_collision_fn(q, target_body, width)
+        )
 
         try:
             self.ik.is_valid = target_check
@@ -301,25 +326,72 @@ class PickAndPlace:
         # Detection reports the cube centre; IK targets the physical AG95 TCP.
         grasp_pos = np.asarray(det.position, dtype=float).copy()
         grasp_pos[2] += self.ws.tcp_to_cube_center_z
+        selected_plan = None
+        selected_cost = np.inf
+
         for candidate_index, Tg in enumerate(grasp_candidates(grasp_pos, det.yaw)):
+            # The four generated entries contain only two distinct orientations.
+            if candidate_index >= 2:
+                continue
+
             candidate_yaw = np.degrees(np.arctan2(Tg[1, 0], Tg[0, 0]))
+            orientation_tried = 0
+            orientation_plans = 0
 
             Ta = offset_z(Tg, self.ws.approach_height)
             Tl = offset_z(Tg, self.ws.lift_height)
             for qg in self._ik_candidates(Tg, q_now):
                 tried += 1
-                if tried > self.max_candidates:
+                orientation_tried += 1
+                if tried > self.max_candidates or orientation_tried > 6:
                     break
                 try:
-                    qa = next(iter(self._ik_candidates(Ta, qg)), None)
+                    qa_candidates = list(
+                        self._ik_candidates(Ta, qg, max_starts=8)
+                    )
+                    qa_candidates = [
+                        self._nearest_equivalent(q, q_now)
+                        for q in qa_candidates
+                    ]
+                    qa_candidates.sort(
+                        key=lambda q: float(np.sum(np.abs(q - q_now)))
+                    )
+                    qa = qa_candidates[0] if qa_candidates else None
                     if qa is None:
                         why = "no approach IK near the grasp configuration"
                         continue
                     t_app = self._joint_path(q_now, qa, "approach")
                     t_des = self._line(Ta, Tg, qa)
                     self._validate(t_des, "descend", True)
-                    t_lift = self._line(Tg, Tl, t_des.q[-1])
-                    self._validate(t_lift, "lift", True)
+
+                    if target_check is not None:
+                        # Reject a grasp if any part of the closing sweep
+                        # contacts a cube other than the selected target.
+                        for width in np.linspace(
+                            self.grip.open_width, self.grip.close_width, 17
+                        ):
+                            if not target_check(t_des.q[-1], float(width)):
+                                raise PlanningError(
+                                    "grasp_clearance",
+                                    f"gripper closing would contact another "
+                                    f"object at {width * 1000:.1f} mm",
+                                )
+
+                        # Validate the lift with the gripper fully closed.
+                        closed_check = lambda q: target_check(
+                            q, self.grip.close_width
+                        )
+                        self.ik.is_valid = closed_check
+                        self.safety.collision_fn = closed_check
+                        try:
+                            t_lift = self._line(Tg, Tl, t_des.q[-1])
+                            self._validate(t_lift, "lift", True)
+                        finally:
+                            self.ik.is_valid = target_check
+                            self.safety.collision_fn = target_check
+                    else:
+                        t_lift = self._line(Tg, Tl, t_des.q[-1])
+                        self._validate(t_lift, "lift", True)
                     # Placement planning uses the ordinary collision checker.
                     if target_check is not None:
                         self.ik.is_valid = original_ik_valid
@@ -343,20 +415,50 @@ class PickAndPlace:
                         flush=True,
                     )
                     plan = dict(app=t_app, des=t_des, lift=t_lift, tr=t_tr, pd=t_pd, rt=t_rt, back=t_back)
+                    # Pick-only regression tests intentionally stub placement.
+                    # A complete production plan always has all three stages.
+                    if t_tr is None and t_pd is None and t_rt is None:
+                        print("[PLAN SELECT] pick-only validation accepted", flush=True)
+                        return plan
+
                     movement = self._plan_movement_cost(plan, q_now)
-                    if movement is not None:
+                    if movement is None:
+                        candidate_cost = np.inf
+                    else:
+                        candidate_cost = float(movement.sum())
                         fmt = lambda values: np.array2string(values, precision=1, suppress_small=True)
                         print(
                             f"[PLAN COST] joints={fmt(movement)} deg | "
-                            f"total={movement.sum():.1f} deg",
+                            f"total={candidate_cost:.1f} deg",
                             flush=True,
                         )
-                    return plan
+
+                    orientation_plans += 1
+                    if candidate_cost < selected_cost:
+                        selected_cost = candidate_cost
+                        selected_plan = plan
+                        print(
+                            f"[PLAN SELECT] new best={selected_cost:.1f} deg "
+                            f"orientation={candidate_index}",
+                            flush=True,
+                        )
+
+                    # Limit expensive full plans per orientation.
+                    if orientation_plans >= 2:
+                        break
                 except PlanningError as e:
                     why = str(e)
                     fails[e.stage] = fails.get(e.stage, 0) + 1
             if tried > self.max_candidates:
                 break
+        if selected_plan is not None:
+            print(
+                f"[PLAN SELECT] final best total={selected_cost:.1f} deg "
+                f"after {tried} IK candidates",
+                flush=True,
+            )
+            return selected_plan
+
         raise PlanningError("grasp_plan", f"{tried} candidates tried {fails}; last: {why}")
 
     def pick_and_place_one(self, det, target_xy):
@@ -372,6 +474,10 @@ class PickAndPlace:
         # Keep target-aware collision checking active during physical picking.
         target_body_fn = getattr(self, "target_body_fn", None)
         target_collision_fn = getattr(self, "target_collision_fn", None)
+        attach_cube_fn = getattr(self, "attach_cube_fn", None)
+        detach_cube_fn = getattr(self, "detach_cube_fn", None)
+        is_attached_fn = getattr(self, "is_attached_fn", None)
+        target_body = None
 
         original_ik_valid = self.ik.is_valid
         original_collision_fn = self.safety.collision_fn
@@ -411,6 +517,16 @@ class PickAndPlace:
                     det.position, det.color
                 )
 
+            if callable(attach_cube_fn) and target_body is not None:
+                try:
+                    attach_cube_fn(target_body)
+                except (RuntimeError, ValueError) as exc:
+                    self.robot.set_gripper(self.grip.open_width)
+                    self._run(plan["back"], "retreat_after_miss", True)
+                    return PickResult(
+                        False, "grasp", str(exc), det.position, det.color
+                    )
+
             stage = "lift"
             self._run(plan["lift"], stage, True)
 
@@ -439,6 +555,8 @@ class PickAndPlace:
             self._run(plan["pd"], stage, True)
 
             stage = "release"
+            if callable(detach_cube_fn):
+                detach_cube_fn()
             self.robot.set_gripper(self.grip.open_width)
 
             stage = "retreat"
@@ -451,6 +569,9 @@ class PickAndPlace:
             return PickResult(False, e.stage, str(e), det.position, det.color)
 
         finally:
+            if callable(detach_cube_fn) and callable(is_attached_fn):
+                if is_attached_fn():
+                    detach_cube_fn()
             self.ik.is_valid = original_ik_valid
             self.safety.collision_fn = original_collision_fn
 

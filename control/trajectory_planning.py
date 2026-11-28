@@ -189,7 +189,10 @@ def plan_waypoints(wps, vmax, amax, dt=0.01):
     return Trajectory(np.concatenate(ts), np.vstack(qs), dt)
 
 
-def plan_joint_rrt(q0, q1, valid, lower, upper, vmax, amax, dt=0.01, seed=0, max_iter=800):
+def plan_joint_rrt(
+    q0, q1, valid, lower, upper, vmax, amax,
+    dt=0.01, seed=0, max_iter=800, attempts=2,
+):
     if not valid(np.asarray(q1, float)):
         raise PlanningError("rrt", "goal configuration is not valid")
 
@@ -198,7 +201,7 @@ def plan_joint_rrt(q0, q1, valid, lower, upper, vmax, amax, dt=0.01, seed=0, max
     best_cost = np.inf
     successful = 0
 
-    attempts = 2
+    attempts = max(1, int(attempts))
     for attempt in range(attempts):
         rng = np.random.default_rng(seed + attempt)
         path = rrt_connect(

@@ -111,4 +111,20 @@
 <joint joint1="ag95_finger2_inner_joint" joint2="ag95_finger1_joint" polycoef="0 1.49462955 0 0 0" solref="0.005 1" />
 <joint joint1="ag95_finger1_tip_joint" joint2="ag95_finger1_joint" polycoef="0 1.49462955 0 0 0" solref="0.005 1" />
 <joint joint1="ag95_finger2_tip_joint" joint2="ag95_finger1_joint" polycoef="0 1.49462955 0 0 0" solref="0.005 1" />
-    </equality><actuator><position name="act_joint1" joint="joint1" kp="1000.0" kv="60.0" ctrlrange="-6.28 6.28" /><position name="act_joint2" joint="joint2" kp="1000.0" kv="60.0" ctrlrange="-6.28 6.28" /><position name="act_joint3" joint="joint3" kp="1000.0" kv="60.0" ctrlrange="-2.7039 2.7039" /><position name="act_joint4" joint="joint4" kp="1000.0" kv="60.0" ctrlrange="-6.28 6.28" /><position name="act_joint5" joint="joint5" kp="1000.0" kv="60.0" ctrlrange="-6.28 6.28" /><position name="act_joint6" joint="joint6" kp="1000.0" kv="60.0" ctrlrange="-6.28 6.28" /><position name="gripper" joint="ag95_finger1_joint" kp="100" kv="2" ctrlrange="0 0.6524" forcerange="-1.5 1.5" /></actuator></mujoco>
+        <weld name="attach_cube_0" body1="ag95" body2="cube_0" active="false"/>
+    <weld name="attach_cube_1" body1="ag95" body2="cube_1" active="false"/>
+    <weld name="attach_cube_2" body1="ag95" body2="cube_2" active="false"/>
+    <weld name="attach_cube_3" body1="ag95" body2="cube_3" active="false"/>
+    <weld name="attach_cube_4" body1="ag95" body2="cube_4" active="false"/>
+    <weld name="attach_cube_5" body1="ag95" body2="cube_5" active="false"/>
+    <weld name="attach_cube_6" body1="ag95" body2="cube_6" active="false"/>
+    <weld name="attach_cube_7" body1="ag95" body2="cube_7" active="false"/>
+    <weld name="attach_cube_8" body1="ag95" body2="cube_8" active="false"/>
+    <weld name="attach_cube_9" body1="ag95" body2="cube_9" active="false"/>
+    <weld name="attach_cube_10" body1="ag95" body2="cube_10" active="false"/>
+    <weld name="attach_cube_11" body1="ag95" body2="cube_11" active="false"/>
+    <weld name="attach_cube_12" body1="ag95" body2="cube_12" active="false"/>
+    <weld name="attach_cube_13" body1="ag95" body2="cube_13" active="false"/>
+    <weld name="attach_cube_14" body1="ag95" body2="cube_14" active="false"/>
+    <weld name="attach_cube_15" body1="ag95" body2="cube_15" active="false"/>
+</equality><actuator><position name="act_joint1" joint="joint1" kp="1000.0" kv="60.0" ctrlrange="-6.28 6.28" /><position name="act_joint2" joint="joint2" kp="1000.0" kv="60.0" ctrlrange="-6.28 6.28" /><position name="act_joint3" joint="joint3" kp="1000.0" kv="60.0" ctrlrange="-2.7039 2.7039" /><position name="act_joint4" joint="joint4" kp="1000.0" kv="60.0" ctrlrange="-6.28 6.28" /><position name="act_joint5" joint="joint5" kp="1000.0" kv="60.0" ctrlrange="-6.28 6.28" /><position name="act_joint6" joint="joint6" kp="1000.0" kv="60.0" ctrlrange="-6.28 6.28" /><position name="gripper" joint="ag95_finger1_joint" kp="100" kv="2" ctrlrange="0 0.6524" forcerange="-1.5 1.5" /></actuator></mujoco>

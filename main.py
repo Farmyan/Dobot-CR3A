@@ -54,8 +54,9 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
   <div class="card">
     <h2>DOBOT CR3A Color Sorter</h2>
-    <p>Spawns 4+ colored 25 mm sponge cubes (random counts per color) &amp; matching floor pads.</p>
-    <button class="btn-gen" onclick="sendCmd('generate')">Generate Random Cubes</button>
+    <p>Generate 1 or 15 validated 25 mm sponge cubes &amp; matching floor pads.</p>
+    <button class="btn-gen" onclick="sendCmd('generate')">Generate Random Cubes (15)</button>
+    <button class="btn-gen" onclick="sendCmd('generate_one')">Generate One Cube</button>
     <button class="btn-clr" onclick="sendCmd('clear')">Clear Table</button>
     <div class="status" id="status">Ready</div>
   </div>
@@ -101,9 +102,19 @@ def _start_browser_ui(state, robot):
                 self.wfile.write(HTML_PAGE.encode())
 
         def do_POST(self):
-            if "generate" in self.path:
+            if "generate_one" in self.path:
+                state["requested_cube_count"] = 1
                 state["regenerate"] = True
-                state["status"] = "Generating new random cubes & floor zones..."
+                state["regenerate_source"] = "browser Generate One Cube button"
+                print("[RESET REQUEST] Browser Generate One Cube button", flush=True)
+                state["status"] = "Generating one validated cube..."
+                robot.abort_requested = True
+            elif "generate" in self.path:
+                state["requested_cube_count"] = 15
+                state["regenerate"] = True
+                state["regenerate_source"] = "browser Generate Random Cubes button"
+                print("[RESET REQUEST] Browser Generate Random Cubes button", flush=True)
+                state["status"] = "Generating 15 random cubes & floor zones..."
                 robot.abort_requested = True
             elif "clear" in self.path:
                 state["clear"] = True
@@ -129,6 +140,8 @@ def run_interactive_viewer(env, pnp, sol_q, vw, state):
     # Track exact occupied sub-slots per color so cubes NEVER stack on top of each other
     placed_slots_by_color = {}
     failed_keys = set()
+    zone_cache = {}
+    initialized = False
     last_diag_time = 0.0
 
     try:
@@ -139,6 +152,7 @@ def run_interactive_viewer(env, pnp, sol_q, vw, state):
                 pnp.robot.abort_requested = False
                 placed_slots_by_color.clear()
                 failed_keys.clear()
+                zone_cache.clear()
                 env.clear_cubes()
                 try:
                     pnp.go_observe()
@@ -147,19 +161,99 @@ def run_interactive_viewer(env, pnp, sol_q, vw, state):
                 state["status"] = "Table cleared. Click 'Generate Random Cubes'."
 
             if state["regenerate"]:
+                source = state.pop("regenerate_source", "startup")
+                print(f"[RESET CONSUMED] source={source}", flush=True)
                 state["regenerate"] = False
                 pnp.robot.abort_requested = False
+                requested_cube_count = int(state.pop("requested_cube_count", 15))
+
+                if not initialized:
+                    counts = env.reset(sol_q, num_cubes=requested_cube_count)
+                    initialized = True
+                else:
+                    try:
+                        pnp.go_observe()
+                        pnp.robot.set_gripper(pnp.grip.open_width)
+                        env.clear_cubes()
+                        counts = env.spawn_random_batch(num_cubes=requested_cube_count)
+                    except Exception as exc:
+                        print(f"[REGENERATE ABORTED] Recovery failed: {exc}", flush=True)
+                        state["status"] = f"Regeneration cancelled: {exc}"
+                        continue
+
                 placed_slots_by_color.clear()
                 failed_keys.clear()
-                counts = env.reset(sol_q)
+                zone_cache.clear()
+
                 if counts:
                     desc = ", ".join(f"{v} {k}" for k, v in counts.items())
                     state["status"] = f"Spawned: {desc}"
-
             vw.sync()
-            dets, zones = pnp.detect_scene()
+            if not state.get("_live_frame_saved"):
+                import cv2
+                rgb = pnp.camera.capture()
+                cv2.imwrite(
+                    "debug_live_detection.png",
+                    cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                )
+                state["_live_frame_saved"] = True
+                print("[DEBUG] Saved debug_live_detection.png", flush=True)
+                dets, zones = pnp.det.detect_all(
+                    rgb,
+                    pnp.camera.intrinsics,
+                    pnp.camera.T_base_cam(),
+                )
+            else:
+                rgb = pnp.camera.capture()
+                dets, zones = pnp.det.detect_all(
+                    rgb,
+                    pnp.camera.intrinsics,
+                    pnp.camera.T_base_cam(),
+                )
 
-            if not hasattr(state, "_first_detection_logged"):
+                if len(zones) < 4 and not state.get("_missing_zone_frame_saved"):
+                    import cv2
+
+                    cv2.imwrite(
+                        "debug_missing_zones.png",
+                        cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                    )
+                    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+                    for color in ("red", "yellow", "green", "blue"):
+                        mask = pnp.det.color_mask(hsv, color)
+                        cv2.imwrite(f"debug_missing_{color}_mask.png", mask)
+
+                    print("\\n[MISSING ZONE FRAME]", flush=True)
+                    print(f"  Detected zones: {list(zones.keys())}", flush=True)
+                    print(f"  Simulator zone positions: {env.get_zone_positions()}", flush=True)
+                    print("[DEBUG] Saved missing-zone frame and color masks.", flush=True)
+                    state["_missing_zone_frame_saved"] = True
+
+                if len(zones) < 4 and not state.get("_missing_zone_frame_saved"):
+                    import cv2
+
+                    cv2.imwrite(
+                        "debug_missing_zones.png",
+                        cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                    )
+
+                    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+                    for color in ("red", "yellow", "green", "blue"):
+                        mask = pnp.det.color_mask(hsv, color)
+                        cv2.imwrite(f"debug_missing_{color}_mask.png", mask)
+
+                    print("\\n[MISSING ZONE FRAME]", flush=True)
+                    print(f"  Detected zones: {list(zones.keys())}", flush=True)
+                    print(f"  Simulator zone positions: {env.get_zone_positions()}", flush=True)
+                    print("[DEBUG] Saved missing-zone frame and color masks.", flush=True)
+                    state["_missing_zone_frame_saved"] = True
+
+            # Keep stationary pad positions through temporary camera occlusion.
+            # Current-frame detections always override cached positions.
+            zone_cache.update(zones)
+            zones = {**zone_cache, **zones}
+
+            if not state.get("_first_detection_logged"):
                 from collections import Counter
                 state["_first_detection_logged"] = True
                 print("\\n[FIRST LIVE DETECTION]", flush=True)
@@ -263,16 +357,20 @@ def run_sim(n_episodes, viewer, seed, margin=0.0025):
         import mujoco.viewer
 
         viewer_state = {
-            "regenerate": True,
+            "regenerate": False,
+            "requested_cube_count": 15,
             "clear": False,
-            "status": "Initializing...",
+            "status": "Ready. Choose one cube or 15 cubes.",
         }
         viewer_robot_ref = {"robot": None}
 
         def key_callback(keycode):
             robot = viewer_robot_ref["robot"]
             if keycode == ord("R"):
+                viewer_state["requested_cube_count"] = 15
                 viewer_state["regenerate"] = True
+                viewer_state["regenerate_source"] = "keyboard R"
+                print("[RESET REQUEST] Keyboard R", flush=True)
                 if robot is not None:
                     robot.abort_requested = True
             elif keycode == ord("C"):
@@ -336,6 +434,9 @@ def run_sim(n_episodes, viewer, seed, margin=0.0025):
     # Target-aware collision checking for individual cube grasping.
     pnp.target_body_fn = env.cube_body_for_position
     pnp.target_collision_fn = env.config_collision_free_for_target
+    pnp.attach_cube_fn = env.attach_cube
+    pnp.detach_cube_fn = env.detach_cube
+    pnp.is_attached_fn = env.is_cube_attached
     # Validate every cube against the complete proposed layout.
     def validate_complete_layout(points, yaws):
         from types import SimpleNamespace
@@ -350,10 +451,15 @@ def run_sim(n_episodes, viewer, seed, margin=0.0025):
         saved_qvel = env.data.qvel.copy()
         saved_ctrl = env.data.ctrl.copy()
         original_plan_place = pnp._plan_place
+        original_layout_validation_mode = getattr(
+            pnp, "layout_validation_mode", False
+        )
 
         cube_z = WORKSPACE.table_z + WORKSPACE.cube_size / 2 + 0.002
         zone_target = np.array([0.410, -0.1875])
         started = time.perf_counter()
+        checked_cubes = 0
+        removed_cubes = 0
 
         try:
             env.clear_cubes()
@@ -375,48 +481,99 @@ def run_sim(n_episodes, viewer, seed, margin=0.0025):
             if viewer_runtime is not None:
                 viewer_runtime[0].sync()
 
-            # Validate picks only; placement is outside this check.
+            # Validate a complete sequential removal order, not simultaneous access.
             pnp._plan_place = lambda target_xy, q_start, **kwargs: (None, None, None)
+            pnp.layout_validation_mode = True
 
-            for i, point in enumerate(points):
-                for j, adr in enumerate(env.jadr):
-                    env.data.qpos[adr] = sol.q[j]
+            remaining = list(range(len(points)))
 
-                for joint_name in chain.names:
-                    dof = env.model.joint(joint_name).dofadr[0]
-                    env.data.qvel[dof] = 0.0
+            while remaining:
+                found_pick = False
 
-                mujoco.mj_forward(env.model, env.data)
+                # A successful pick removes an obstacle, so restart the search
+                # after each removal with the updated scene.
+                for i in list(remaining):
+                    checked_cubes += 1
 
-                det = SimpleNamespace(
-                    position=np.array([
-                        point[0],
-                        point[1],
-                        WORKSPACE.table_z + WORKSPACE.cube_size / 2,
-                    ]),
-                    yaw=float(yaws[i]),
-                )
+                    for j, adr in enumerate(env.jadr):
+                        env.data.qpos[adr] = sol.q[j]
 
-                cube_started = time.perf_counter()
-                try:
-                    pnp._plan_pick(det, zone_target)
+                    for joint_name in chain.names:
+                        dof = env.model.joint(joint_name).dofadr[0]
+                        env.data.qvel[dof] = 0.0
+
+                    mujoco.mj_forward(env.model, env.data)
+
+                    det = SimpleNamespace(
+                        position=np.array([
+                            points[i, 0],
+                            points[i, 1],
+                            WORKSPACE.table_z + WORKSPACE.cube_size / 2,
+                        ]),
+                        yaw=float(yaws[i]),
+                    )
+
+                    cube_started = time.perf_counter()
+
+                    try:
+                        pnp._plan_pick(det, zone_target)
+                    except PlanningError as exc:
+                        reason = str(exc).replace("\\n", " ")[:180]
+                        print(
+                            f"[Layout validator] Cube {i + 1}: BLOCKED "
+                            f"({reason}) "
+                            f"({time.perf_counter() - cube_started:.2f}s)",
+                            flush=True,
+                        )
+                        continue
+
+                    # The production pick plan passed. Simulate removing this
+                    # cube from the workspace before testing the next one.
+                    adr = env.cube_adr[i]
+                    env.data.qpos[adr:adr + 7] = [
+                        5.0 + i,
+                        5.0,
+                        WORKSPACE.cube_size / 2,
+                        1.0, 0.0, 0.0, 0.0,
+                    ]
+
+                    dof = env.model.joint(
+                        f"{env.cubes[i]}_free"
+                    ).dofadr[0]
+                    env.data.qvel[dof:dof + 6] = 0.0
+
+                    mujoco.mj_forward(env.model, env.data)
+
+                    remaining.remove(i)
+                    removed_cubes += 1
+                    found_pick = True
+
                     print(
-                        f"[Layout validator] Cube {i + 1}/{len(points)}: PASS "
+                        f"[Layout validator] Removal "
+                        f"{removed_cubes}/{len(points)}: cube {i + 1} PASS "
                         f"({time.perf_counter() - cube_started:.2f}s)",
                         flush=True,
                     )
-                except PlanningError as exc:
+                    break
+
+                if not found_pick:
                     print(
-                        f"[Layout validator] Cube {i + 1}/{len(points)}: "
-                        f"FAIL â€” {exc}",
+                        f"[Layout validator] DEADLOCK: no valid pick among "
+                        f"{len(remaining)} remaining cubes. Layout rejected.",
                         flush=True,
                     )
                     return False
 
+            print(
+                f"[Layout validator] Complete removal sequence validated "
+                f"({removed_cubes}/{len(points)} cubes).",
+                flush=True,
+            )
             return True
 
         finally:
             pnp._plan_place = original_plan_place
+            pnp.layout_validation_mode = original_layout_validation_mode
             env.data.qpos[:] = saved_qpos
             env.data.qvel[:] = saved_qvel
             env.data.ctrl[:] = saved_ctrl
@@ -426,7 +583,8 @@ def run_sim(n_episodes, viewer, seed, margin=0.0025):
                 viewer_runtime[0].sync()
 
             print(
-                f"[Layout validator] Checked {len(points)} cubes in "
+                f"[Layout validator] Tried {checked_cubes} pick plans; removed "
+                f"{removed_cubes}/{len(points)} cubes in "
                 f"{time.perf_counter() - started:.2f}s; simulation restored.",
                 flush=True,
             )
@@ -435,16 +593,7 @@ def run_sim(n_episodes, viewer, seed, margin=0.0025):
 
     import time
 
-    if not viewer:
-        print("[6/6] Starting environment reset...", flush=True)
-        t0 = time.perf_counter()
 
-        env.reset(sol.q)
-
-        print(
-            f"[6/6] Environment reset completed in {time.perf_counter() - t0:.2f}s",
-            flush=True
-        )
     ok_obs = env.config_collision_free(sol.q)
     print('clearance margin %.1f mm; observe pose passes the check: %s' % (margin * 1000, ok_obs))
     if not ok_obs:
@@ -510,8 +659,3 @@ if __name__ == "__main__":
     ap.add_argument("--ip", default="192.168.5.1")
     a = ap.parse_args()
     run_sim(a.episodes, a.viewer, a.seed, a.margin) if a.mode == "sim" else run_real(a.ip, 0.1)
-
-
-
-
-

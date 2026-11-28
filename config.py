@@ -41,7 +41,7 @@ class WorkspaceConfig:
     spawn_y: tuple = (-0.225, 0.225)
     min_r: float = 0.32
     max_r: float = 0.48
-    min_cube_spacing: float = 0.068        # > 55 mm open gripper width so fingers never clip neighbors
+    min_cube_spacing: float = 0.030        # 30 mm center spacing; complete-layout grasp validation enforces clearance
     min_zone_spacing: float = 0.145        # keeps 120x120 mm pads well separated
     place_xy: tuple = (0.15, -0.30)
     place_spacing: float = 0.045

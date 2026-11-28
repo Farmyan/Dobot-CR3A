@@ -89,6 +89,17 @@ class SimEnvironment:
         self.cube_geoms = [m.geom(f"{c}_geom").id for c in self.cubes]
         self.cube_colors = ["red"] * len(self.cubes)
 
+        self.attach_body = m.body("ag95").id
+        self.cube_weld_ids = {
+            body: mujoco.mj_name2id(
+                m, mujoco.mjtObj.mjOBJ_EQUALITY, f"attach_cube_{i}"
+            )
+            for i, body in enumerate(self.cube_bodies)
+        }
+        if any(eqid < 0 for eqid in self.cube_weld_ids.values()):
+            raise RuntimeError("Missing one or more cube attachment welds")
+        self.attached_cube_body = None
+
         self.zones = sorted(n for n in (m.body(i).name for i in range(m.nbody)) if n.startswith("zone_"))
         self.zone_mocap = [int(m.body_mocapid[m.body(z).id]) for z in self.zones]
         self.zone_color_names = [z.replace("zone_", "") for z in self.zones]
@@ -202,6 +213,7 @@ class SimEnvironment:
         return out
 
     def clear_cubes(self):
+        self.detach_cube()
         d = self.data
         for k, adr in enumerate(self.cube_adr):
             d.qpos[adr:adr + 7] = [
@@ -210,21 +222,30 @@ class SimEnvironment:
             j_dof = self.model.joint(f"{self.cubes[k]}_free").dofadr[0]
             d.qvel[j_dof:j_dof + 6] = 0.0
 
-        for mid in self.zone_mocap:
-            d.mocap_pos[mid] = [6.0, 6.0, -0.05]
 
         mujoco.mj_forward(self.model, d)
 
-    def spawn_random_batch(self):
-        """Generate exactly 15 cubes and four reachable color zones."""
+    def spawn_random_batch(self, num_cubes=15):
+        """Generate a validated batch of 1..N cubes and four reachable color zones."""
         self._reachability_cache.clear()
 
+        num_cubes = int(num_cubes)
+        if not 1 <= num_cubes <= len(self.cubes):
+            raise ValueError(
+                f"num_cubes must be between 1 and {len(self.cubes)}, got {num_cubes}"
+            )
+
         palette = ["red", "yellow", "green", "blue"]
-        counts = {"red": 4, "yellow": 4, "green": 3, "blue": 4}
+        if num_cubes == 15:
+            counts = {"red": 4, "yellow": 4, "green": 3, "blue": 4}
+        else:
+            counts = {color: num_cubes // len(palette) for color in palette}
+            remainder_order = ["red", "yellow", "blue", "green"]
+            for color in remainder_order[:num_cubes % len(palette)]:
+                counts[color] += 1
 
         assert set(palette) == set(CUBE_COLORS)
-        assert sum(counts.values()) == 15
-        assert len(self.cubes) >= 15
+        assert sum(counts.values()) == num_cubes
 
         self.clear_cubes()
 
@@ -249,7 +270,7 @@ class SimEnvironment:
                 flush=True,
             )
 
-        print("[Spawner] Finding 15 reachable cube positions...", flush=True)
+        print(f"[Spawner] Finding {num_cubes} reachable cube positions...", flush=True)
 
         print("[Spawner] Building randomized geometric candidate pool...", flush=True)
 
@@ -272,7 +293,7 @@ class SimEnvironment:
             )
         ], dtype=float)
 
-        if len(candidates) < 15:
+        if len(candidates) < num_cubes:
             raise RuntimeError(
                 f"[Spawner] Only {len(candidates)} geometric cube positions "
                 "satisfy the workspace and zone-clearance constraints."
@@ -303,14 +324,14 @@ class SimEnvironment:
 
                 selected.append(point.copy())
 
-                if len(selected) == 15:
+                if len(selected) == num_cubes:
                     break
 
-            if len(selected) != 15:
+            if len(selected) != num_cubes:
                 continue
 
             # Generate orientations now so validation and spawning use the same yaw.
-            selected_yaws = self.rng.uniform(-np.pi, np.pi, size=len(selected))
+            selected_yaws = np.zeros(len(selected), dtype=float)
 
             print(
                 f"[Spawner] Validating randomized layout "
@@ -320,17 +341,20 @@ class SimEnvironment:
 
             layout_ok = True
 
-            for cube_index, point in enumerate(selected):
-                if not self._is_reachable_xy(point, purpose="pick"):
-                    last_failed_cube = cube_index + 1
-                    layout_ok = False
-                    print(
-                        f"[Spawner] Candidate failed production validation "
-                        f"at cube {last_failed_cube}/15. Trying another layout.",
-                        flush=True,
-                    )
-                    break
-
+            # The sequential production validator performs the definitive
+            # graspability and neighbor-aware checks. Avoid duplicate multi-start
+            # IK screening when that validator is installed.
+            if self.layout_validator_fn is None:
+                for cube_index, point in enumerate(selected):
+                    if not self._is_reachable_xy(point, purpose="pick"):
+                        last_failed_cube = cube_index + 1
+                        layout_ok = False
+                        print(
+                            f"[Spawner] Candidate failed reachability screening "
+                            f"at cube {last_failed_cube}/{num_cubes}. Trying another layout.",
+                            flush=True,
+                        )
+                        break
             if layout_ok and self.layout_validator_fn is not None:
                 print("[Spawner] Checking neighbor-aware graspability...", flush=True)
                 try:
@@ -345,27 +369,19 @@ class SimEnvironment:
                 cube_points = selected
                 break
 
-        if len(cube_points) != 15:
+        if len(cube_points) != num_cubes:
             raise RuntimeError(
-                f"[Spawner] Could not generate 15 fully validated cubes "
+                f"[Spawner] Could not generate {num_cubes} fully validated cubes "
                 f"after {max_layout_attempts} randomized layouts. "
-                f"Last failed cube: {last_failed_cube}/15. "
+                f"Last failed cube: {last_failed_cube}/{num_cubes}. "
                 "No partial layout was committed."
             )
 
         print(
-            "[Spawner] All 15 cube positions passed production validation.",
+            f"[Spawner] All {num_cubes} cube positions passed production validation.",
             flush=True,
         )
 
-        # Commit the complete layout only after all 19 positions pass validation.
-        for color_name, mid in zip(self.zone_color_names, self.zone_mocap):
-            if color_name in zone_map:
-                point = zone_map[color_name]
-                self.data.mocap_pos[mid] = [point[0], point[1], 0.0006]
-                self.data.mocap_quat[mid] = [1.0, 0.0, 0.0, 0.0]
-            else:
-                self.data.mocap_pos[mid] = [6.0, 6.0, -0.05]
 
         d = self.data
         idx = 0
@@ -401,9 +417,10 @@ class SimEnvironment:
         return actual_counts
 
     # ---- scene ----
-    def reset(self, q_home):
+    def reset(self, q_home, num_cubes=15):
         d = self.data
         mujoco.mj_resetData(self.model, d)
+        self.attached_cube_body = None
         for a, v in zip(self.jadr, q_home):
             d.qpos[a] = v
         d.ctrl[self.arm_act] = q_home
@@ -416,9 +433,10 @@ class SimEnvironment:
             d.qpos[joint.qposadr[0]] = open_angle * multiplier
 
         mujoco.mj_forward(self.model, d)
-        # Return the generated counts to the browser-control loop.  Without this,
-        # clicking Generate makes main.py call counts.items() on None and exits.
-        counts = self.spawn_random_batch()
+        # Classifier pads have permanent positions; initialize them after the
+        # startup simulation reset, not during subsequent cube generations.
+        self.randomize_zones(["red", "yellow", "green", "blue"])
+        counts = self.spawn_random_batch(num_cubes=num_cubes)
         self.unsafe_contacts = self.joint_violations = 0
         self.unsafe_pairs = {}
         return counts
@@ -489,15 +507,32 @@ class SimEnvironment:
 
         return int(self.cube_bodies[nearest])
 
-    def config_collision_free_for_target(self, q, target_cube_body):
-        """Check a configuration, allowing gripper contact with one target cube only."""
-        return self.config_collision_free(q, target_cube_body=target_cube_body)
+    def config_collision_free_for_target(
+        self, q, target_cube_body, gripper_width=None
+    ):
+        """Check a configuration, allowing contact with one target cube only."""
+        return self.config_collision_free(
+            q, target_cube_body=target_cube_body,
+            gripper_width=gripper_width,
+        )
 
-    def config_collision_free(self, q, target_cube_body=None):
+    def config_collision_free(
+        self, q, target_cube_body=None, gripper_width=None
+    ):
         s, m = self._scratch, self._cm
         s.qpos[:] = self.data.qpos
         for a, v in zip(self.jadr, q):
             s.qpos[a] = v
+
+        # Set AG95 master and mimic joints explicitly in scratch qpos.
+        if gripper_width is not None:
+            angle = self.gripper_angle_for_width(float(gripper_width))
+            master = m.joint("ag95_finger1_joint")
+            s.qpos[master.qposadr[0]] = angle
+            for joint_name, multiplier in AG95_MIMICS.items():
+                joint = m.joint(joint_name)
+                s.qpos[joint.qposadr[0]] = angle * multiplier
+
         mujoco.mj_fwdPosition(m, s)
         for i in range(s.ncon):
             c = s.contact[i]
@@ -534,6 +569,53 @@ class SimEnvironment:
                     continue
                 return False
         return True
+
+    def is_cube_attached(self):
+        body = self.attached_cube_body
+        if body is None:
+            return False
+        eqid = self.cube_weld_ids.get(body, -1)
+        return eqid >= 0 and bool(self.data.eq_active[eqid])
+
+    def detach_cube(self):
+        body = self.attached_cube_body
+        if body is None:
+            return
+        eqid = self.cube_weld_ids[body]
+        self.data.eq_active[eqid] = False
+        self.attached_cube_body = None
+        mujoco.mj_forward(self.model, self.data)
+
+    def attach_cube(self, cube_body):
+        body = int(cube_body)
+        if body not in self.cube_weld_ids:
+            raise ValueError(f"Unknown cube body ID: {body}")
+        if self.is_cube_attached():
+            raise RuntimeError("A cube is already attached")
+
+        mujoco.mj_forward(self.model, self.data)
+        if body not in self._held_cubes():
+            raise RuntimeError(
+                "Cannot attach selected cube: no physical gripper contact"
+            )
+
+        d = self.data
+        R1 = d.xmat[self.attach_body].reshape(3, 3)
+        p1 = d.xpos[self.attach_body]
+        R2 = d.xmat[body].reshape(3, 3)
+        p2 = d.xpos[body]
+
+        relative_position = R1.T @ (p2 - p1)
+        relative_rotation = np.ascontiguousarray(R1.T @ R2).reshape(9)
+        relative_quaternion = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mat2Quat(relative_quaternion, relative_rotation)
+
+        eqid = self.cube_weld_ids[body]
+        self.model.eq_data[eqid, 3:6] = relative_position
+        self.model.eq_data[eqid, 6:10] = relative_quaternion
+        d.eq_active[eqid] = True
+        self.attached_cube_body = body
+        mujoco.mj_forward(self.model, d)
 
     def _held_cubes(self):
         d, m = self.data, self.model
