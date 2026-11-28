@@ -1,4 +1,4 @@
-"""High-level autonomous pick-and-place with spaced 2x2 sub-slots per colored floor pad."""
+﻿"""High-level autonomous pick-and-place with spaced 2x2 sub-slots per colored floor pad."""
 from dataclasses import dataclass
 import numpy as np
 from control.trajectory_planning import plan_joint, plan_cartesian_line, plan_joint_rrt, PlanningError
@@ -159,7 +159,32 @@ class PickAndPlace:
 
     def go_observe(self):
         q0 = self.robot.get_joint_positions()
-        self._run(self._joint_path(q0, self.q_observe, "go_observe"), "go_observe")
+        q_target = self._nearest_equivalent(self.q_observe, q0)
+        self._run(self._joint_path(q0, q_target, "go_observe"), "go_observe")
+
+    def go_camera_observe(self, q_target, stage):
+        """Move to a camera observation pose using safe joint planning."""
+        q0 = np.asarray(self.robot.get_joint_positions(), dtype=float)
+        q_target = self._nearest_equivalent(
+            np.asarray(q_target, dtype=float), q0
+        )
+
+        if not self.ik.is_valid is None:
+            if not self.ik.is_valid(q_target):
+                raise PlanningError(stage, "Observation pose is blocked")
+
+        traj = self._joint_path(q0, q_target, stage)
+        self._run(traj, stage)
+
+    def go_spawn_observe(self):
+        self.go_camera_observe(
+            self.q_spawn_observe, "observe_spawn"
+        )
+
+    def go_classifier_observe(self):
+        self.go_camera_observe(
+            self.q_classifier_observe, "observe_classifier"
+        )
 
     def detect_scene(self):
         rgb = self.camera.capture()
@@ -466,6 +491,10 @@ class PickAndPlace:
             try:
                 plan = self._plan_pick(det, target_xy)
             except PlanningError:
+                # Avoid unnecessary home recovery in VX500 sorting.
+                if getattr(self, "q_spawn_observe", None) is not None:
+                    raise
+
                 self.go_observe()
                 plan = self._plan_pick(det, target_xy)
         except PlanningError as e:
@@ -600,4 +629,7 @@ class PickAndPlace:
         except PlanningError:
             pass
         return dets, results
+
+
+
 

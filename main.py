@@ -1,4 +1,4 @@
-"""Entry point.
+﻿"""Entry point.
   python main.py --mode sim --episodes 100
   python main.py --mode sim --viewer          (opens browser control panel + MuJoCo 3D viewer)
   python main.py --mode real                  (supervised; see README deployment checklist)"""
@@ -102,6 +102,18 @@ def _start_browser_ui(state, robot):
                 self.wfile.write(HTML_PAGE.encode())
 
         def do_POST(self):
+            if "generate" in self.path and (
+                state.get("generating", False)
+                or state.get("regenerate", False)
+            ):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "status": "Generation already in progress..."
+                }).encode())
+                return
+
             if "generate_one" in self.path:
                 state["requested_cube_count"] = 1
                 state["regenerate"] = True
@@ -134,217 +146,354 @@ def _start_browser_ui(state, robot):
 
 
 def run_interactive_viewer(env, pnp, sol_q, vw, state):
+    from collections import Counter
+
     server = _start_browser_ui(state, pnp.robot)
     pnp.robot.viewer = vw
 
-    # Track exact occupied sub-slots per color so cubes NEVER stack on top of each other
     placed_slots_by_color = {}
     failed_keys = set()
     zone_cache = {}
+
     initialized = False
-    last_diag_time = 0.0
+    active_batch = False
+    expected_counts = {}
+    need_spawn_scan = True
+    retry_round = 0
+    empty_scans = 0
+
+    required_colors = {"red", "yellow", "green", "blue"}
 
     try:
         while vw.is_running():
+
             if state["clear"]:
+                active_batch = False
                 state["clear"] = False
                 state["regenerate"] = False
                 pnp.robot.abort_requested = False
+
                 placed_slots_by_color.clear()
                 failed_keys.clear()
                 zone_cache.clear()
+                expected_counts.clear()
+
                 env.clear_cubes()
+
                 try:
                     pnp.go_observe()
-                except Exception:
-                    pass
-                state["status"] = "Table cleared. Click 'Generate Random Cubes'."
+                except Exception as exc:
+                    print(f"[Clear] Recovery: {exc}", flush=True)
+
+                state["status"] = "Table cleared."
 
             if state["regenerate"]:
-                source = state.pop("regenerate_source", "startup")
-                print(f"[RESET CONSUMED] source={source}", flush=True)
+                active_batch = False
+                state["generating"] = True
                 state["regenerate"] = False
                 pnp.robot.abort_requested = False
-                requested_cube_count = int(state.pop("requested_cube_count", 15))
 
-                if not initialized:
-                    counts = env.reset(sol_q, num_cubes=requested_cube_count)
-                    initialized = True
-                else:
-                    try:
+                source = state.pop("regenerate_source", "startup")
+                requested_cube_count = int(
+                    state.pop("requested_cube_count", 15)
+                )
+
+                print(f"[RESET CONSUMED] source={source}", flush=True)
+
+                try:
+                    if not initialized:
+                        counts = env.reset(
+                            sol_q, num_cubes=requested_cube_count
+                        )
+                        initialized = True
+                    else:
                         pnp.go_observe()
                         pnp.robot.set_gripper(pnp.grip.open_width)
                         env.clear_cubes()
-                        counts = env.spawn_random_batch(num_cubes=requested_cube_count)
-                    except Exception as exc:
-                        print(f"[REGENERATE ABORTED] Recovery failed: {exc}", flush=True)
-                        state["status"] = f"Regeneration cancelled: {exc}"
+                        counts = env.spawn_random_batch(
+                            num_cubes=requested_cube_count
+                        )
+
+                    placed_slots_by_color.clear()
+                    failed_keys.clear()
+                    zone_cache.clear()
+
+                    expected_counts = dict(counts or {})
+                    retry_round = 0
+                    empty_scans = 0
+                    need_spawn_scan = True
+                    active_batch = bool(expected_counts)
+
+                    state["status"] = "Cubes generated."
+
+                except Exception as exc:
+                    active_batch = False
+                    state["status"] = f"Generation failed: {exc}"
+                    print(state["status"], flush=True)
+
+                finally:
+                    state["generating"] = False
+
+            vw.sync()
+
+            if not initialized or not active_batch:
+                time.sleep(0.03)
+                continue
+
+            if pnp.robot.abort_requested:
+                time.sleep(0.03)
+                continue
+
+            try:
+                # Classifier positions are measured once per batch.
+                if not zone_cache:
+                    state["status"] = "Scanning classifier pads..."
+                    pnp.go_classifier_observe()
+
+                    if pnp.robot.abort_requested:
                         continue
 
-                placed_slots_by_color.clear()
-                failed_keys.clear()
-                zone_cache.clear()
+                    _, detected_zones = pnp.detect_scene()
 
-                if counts:
-                    desc = ", ".join(f"{v} {k}" for k, v in counts.items())
-                    state["status"] = f"Spawned: {desc}"
-            vw.sync()
-            if not state.get("_live_frame_saved"):
-                import cv2
-                rgb = pnp.camera.capture()
-                cv2.imwrite(
-                    "debug_live_detection.png",
-                    cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                    valid_zones = {
+                        color: zone
+                        for color, zone in detected_zones.items()
+                        if color in required_colors
+                        and 0.30 <= zone.position[0] <= 0.55
+                        and abs(zone.position[1]) <= 0.25
+                    }
+
+                    if set(valid_zones) != required_colors:
+                        raise RuntimeError(
+                            f"Classifier scan incomplete: "
+                            f"{list(valid_zones)}"
+                        )
+
+                    zone_cache.update(valid_zones)
+
+                    print("[VX500] Classifier scan complete.", flush=True)
+
+                    for color, zone in zone_cache.items():
+                        print(
+                            f"  ZONE {color}: "
+                            f"{np.round(zone.position[:2], 5)}",
+                            flush=True
+                        )
+
+                    need_spawn_scan = True
+
+                # Always observe cubes from the spawn-side camera pose.
+                if need_spawn_scan:
+                    state["status"] = "Moving to cube observation..."
+                    pnp.go_spawn_observe()
+
+                    if pnp.robot.abort_requested:
+                        continue
+
+                    need_spawn_scan = False
+
+                dets, _ = pnp.detect_scene()
+
+                # Ignore detections outside the spawn workspace.
+                dets = [
+                    d for d in dets
+                    if d.color in expected_counts
+                    and -0.50 <= d.position[0] <= -0.30
+                    and abs(d.position[1]) <= 0.25
+                ]
+
+                # Diagnostic only: compare VX500 detections with simulation truth.
+                truth = [
+                    (name, pos, color)
+                    for name, pos, color in env.ground_truth_cubes()
+                    if -0.50 <= pos[0] <= -0.30
+                    and abs(pos[1]) <= 0.25
+                ]
+
+                print(
+                    f"[VISION DEBUG] Actual={len(truth)} "
+                    f"Detected={len(dets)}",
+                    flush=True
                 )
-                state["_live_frame_saved"] = True
-                print("[DEBUG] Saved debug_live_detection.png", flush=True)
-                dets, zones = pnp.det.detect_all(
-                    rgb,
-                    pnp.camera.intrinsics,
-                    pnp.camera.T_base_cam(),
-                )
-            else:
-                rgb = pnp.camera.capture()
-                dets, zones = pnp.det.detect_all(
-                    rgb,
-                    pnp.camera.intrinsics,
-                    pnp.camera.T_base_cam(),
-                )
 
-                if len(zones) < 4 and not state.get("_missing_zone_frame_saved"):
-                    import cv2
+                unmatched = set(range(len(dets)))
 
-                    cv2.imwrite(
-                        "debug_missing_zones.png",
-                        cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
-                    )
-                    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-                    for color in ("red", "yellow", "green", "blue"):
-                        mask = pnp.det.color_mask(hsv, color)
-                        cv2.imwrite(f"debug_missing_{color}_mask.png", mask)
+                for name, pos, color in truth:
+                    candidates = [
+                        (float(np.linalg.norm(
+                            dets[i].position[:2] - pos[:2]
+                        )), i)
+                        for i in unmatched
+                        if dets[i].color == color
+                    ]
 
-                    print("\\n[MISSING ZONE FRAME]", flush=True)
-                    print(f"  Detected zones: {list(zones.keys())}", flush=True)
-                    print(f"  Simulator zone positions: {env.get_zone_positions()}", flush=True)
-                    print("[DEBUG] Saved missing-zone frame and color masks.", flush=True)
-                    state["_missing_zone_frame_saved"] = True
+                    if candidates:
+                        error, index = min(candidates)
 
-                if len(zones) < 4 and not state.get("_missing_zone_frame_saved"):
-                    import cv2
+                        if error <= 0.020:
+                            unmatched.remove(index)
+                            print(
+                                f"[VISION DEBUG] {name} {color} "
+                                f"actual={np.round(pos[:2], 5)} "
+                                f"detected={np.round(dets[index].position[:2], 5)} "
+                                f"error={error * 1000:.2f}mm "
+                                f"area={dets[index].area_px:.0f}",
+                                flush=True
+                            )
+                            continue
 
-                    cv2.imwrite(
-                        "debug_missing_zones.png",
-                        cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
-                    )
-
-                    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-                    for color in ("red", "yellow", "green", "blue"):
-                        mask = pnp.det.color_mask(hsv, color)
-                        cv2.imwrite(f"debug_missing_{color}_mask.png", mask)
-
-                    print("\\n[MISSING ZONE FRAME]", flush=True)
-                    print(f"  Detected zones: {list(zones.keys())}", flush=True)
-                    print(f"  Simulator zone positions: {env.get_zone_positions()}", flush=True)
-                    print("[DEBUG] Saved missing-zone frame and color masks.", flush=True)
-                    state["_missing_zone_frame_saved"] = True
-
-            # Keep stationary pad positions through temporary camera occlusion.
-            # Current-frame detections always override cached positions.
-            zone_cache.update(zones)
-            zones = {**zone_cache, **zones}
-
-            if not state.get("_first_detection_logged"):
-                from collections import Counter
-                state["_first_detection_logged"] = True
-                print("\\n[FIRST LIVE DETECTION]", flush=True)
-                print(f"  Cubes: {len(dets)} | Zones: {len(zones)}", flush=True)
-                print(f"  Cube colors: {dict(Counter(d.color for d in dets))}", flush=True)
-                for color, zone in zones.items():
-                    print(f"  ZONE {color}: {np.round(zone.position[:2], 4)}", flush=True)
-                for d in dets[:15]:
-                    print(f"  CUBE {d.color}: {np.round(d.position[:2], 4)}", flush=True)
-
-
-            pending = []
-            for d in dets:
-                if d.color not in zones:
-                    continue
-                z_xy = zones[d.color].position[:2]
-                # Already placed inside this colored pad's 120x120 mm boundary
-                if np.linalg.norm(d.position[:2] - z_xy) < 0.062:
-                    continue
-                key = (d.color, round(float(d.position[0]), 2), round(float(d.position[1]), 2))
-                if key not in failed_keys:
-                    pending.append((d, z_xy, key))
-
-            # Throttled diagnostics when no cube is eligible for sorting.
-            if not pending and time.time() - last_diag_time >= 2.0:
-                last_diag_time = time.time()
-                print("[Detection diagnostic] No eligible cubes.", flush=True)
-
-                for color, zone in zones.items():
                     print(
-                        f"  ZONE {color}: xy={np.round(zone.position[:2], 3)} "
-                        f"area={zone.area_px:.0f}",
-                        flush=True,
+                        f"[VISION MISSING] {name} {color} "
+                        f"actual={np.round(pos[:2], 5)}",
+                        flush=True
                     )
+
+                for index in sorted(unmatched):
+                    d = dets[index]
+                    print(
+                        f"[VISION UNMATCHED] {d.color} "
+                        f"xy={np.round(d.position[:2], 5)} "
+                        f"area={d.area_px:.0f}",
+                        flush=True
+                    )
+
+                placed_total = sum(placed_slots_by_color.values())
+                expected_total = sum(expected_counts.values())
+
+                print(
+                    f"[VX500] Detected={len(dets)} "
+                    f"colors={dict(Counter(d.color for d in dets))} "
+                    f"placed={placed_total}/{expected_total}",
+                    flush=True
+                )
+
+                pending = []
 
                 for d in dets:
+                    if placed_slots_by_color.get(d.color, 0) >= expected_counts[d.color]:
+                        continue
+
                     key = (
                         d.color,
                         round(float(d.position[0]), 2),
-                        round(float(d.position[1]), 2),
+                        round(float(d.position[1]), 2)
                     )
-                    if d.color not in zones:
-                        reason = "NO matching color zone"
+
+                    if key not in failed_keys:
+                        pending.append(
+                            (d, zone_cache[d.color].position[:2], key)
+                        )
+
+                if pending:
+                    empty_scans = 0
+
+                    pending.sort(
+                        key=lambda item: np.linalg.norm(
+                            item[0].position[:2] - item[1]
+                        )
+                    )
+
+                    det_cube, z_xy, key = pending[0]
+
+                    slot_idx = placed_slots_by_color.get(
+                        det_cube.color, 0
+                    )
+
+                    if slot_idx >= len(PAD_SUB_OFFSETS):
+                        raise RuntimeError(
+                            f"No free slot for {det_cube.color}"
+                        )
+
+                    sub = PAD_SUB_OFFSETS[slot_idx]
+                    target_xy = np.array([
+                        z_xy[0] + sub[0],
+                        z_xy[1] + sub[1]
+                    ])
+
+                    state["status"] = (
+                        f"Sorting {det_cube.color.upper()} "
+                        f"cube -> slot {slot_idx + 1}"
+                    )
+
+                    print(f"[Sort] {state['status']}", flush=True)
+
+                    need_spawn_scan = True
+
+                    res = pnp.pick_and_place_one(
+                        det_cube, target_xy
+                    )
+
+                    if pnp.robot.abort_requested:
+                        continue
+
+                    if res.success:
+                        placed_slots_by_color[det_cube.color] = slot_idx + 1
+
+                        failed_keys.clear()
+                        retry_round = 0
+
+                        print(
+                            f"[Sort] Placed "
+                            f"{sum(placed_slots_by_color.values())}"
+                            f"/{expected_total}",
+                            flush=True
+                        )
+
                     else:
-                        distance = float(np.linalg.norm(
-                            d.position[:2] - zones[d.color].position[:2]
-                        ))
-                        if distance < 0.062:
-                            reason = f"INSIDE pad ({distance:.3f} m)"
-                        elif key in failed_keys:
-                            reason = f"PREVIOUSLY FAILED ({distance:.3f} m)"
-                        else:
-                            reason = f"ELIGIBLE ({distance:.3f} m)"
+                        failed_keys.add(key)
+
+                        print(
+                            f"[Sort] Failed {det_cube.color}: "
+                            f"{res.stage}: {res.detail}",
+                            flush=True
+                        )
+
+                    continue
+
+                # Never declare completion solely from an empty image.
+                if placed_total == expected_total and not dets:
+                    active_batch = False
+                    state["status"] = (
+                        f"Sorting complete: "
+                        f"{placed_total}/{expected_total} cubes."
+                    )
+                    print(f"[SUCCESS] {state['status']}", flush=True)
+                    continue
+
+                if failed_keys and retry_round < 3:
+                    retry_round += 1
+                    failed_keys.clear()
 
                     print(
-                        f"  CUBE {d.color}: xy={np.round(d.position[:2], 3)} "
-                        f"area={d.area_px:.0f} -> {reason}",
-                        flush=True,
+                        f"[Sort] Retry round {retry_round}/3",
+                        flush=True
                     )
 
-            if pending:
-                pending.sort(key=lambda item: np.linalg.norm(item[0].position[:2] - item[1]))
-                det_cube, z_xy, key = pending[0]
-                slot_idx = placed_slots_by_color.get(det_cube.color, 0)
-                sub = PAD_SUB_OFFSETS[slot_idx % len(PAD_SUB_OFFSETS)]
-                target_xy = np.array([z_xy[0] + sub[0], z_xy[1] + sub[1]])
-
-                state["status"] = f"Sorting {det_cube.color.upper()} cube -> slot {slot_idx + 1}..."
-                print(f"[Sort] Moving {det_cube.color.upper()} cube -> {det_cube.color.upper()} pad slot {slot_idx + 1}...")
-                res = pnp.pick_and_place_one(det_cube, target_xy)
-                if pnp.robot.abort_requested:
                     continue
-                if res.success:
-                    placed_slots_by_color[det_cube.color] = slot_idx + 1
-                    state["status"] = f"Placed {det_cube.color.upper()} cube (slot {slot_idx + 1})."
+
+                empty_scans += 1
+
+                if empty_scans >= 3:
+                    active_batch = False
+                    state["status"] = (
+                        f"Sorting incomplete: "
+                        f"{placed_total}/{expected_total} placed. "
+                        f"{len(dets)} cubes detected."
+                    )
+                    print(f"[WARNING] {state['status']}", flush=True)
+
                 else:
-                    print(f"[Sort] Skipping {det_cube.color.upper()} cube ({res.stage}: {res.detail})")
-                    failed_keys.add(key)
-            elif pending:
-                state["status"] = "Sorting automatically. Waiting for the next cube..."
-                env.settle(0.02)
-                time.sleep(0.01)
-            else:
-                if not state["status"].startswith("Table cleared"):
-                    state["status"] = "No eligible cubes detected. Check the table or generate new cubes."
-                env.settle(0.02)
-                time.sleep(0.01)
+                    env.settle(0.10)
+                    time.sleep(0.10)
+
+            except Exception as exc:
+                active_batch = False
+                state["status"] = f"Sorting stopped: {exc}"
+                print(f"[VX500 ERROR] {exc}", flush=True)
+
     finally:
         server.shutdown()
         vw.close()
-
 
 def run_sim(n_episodes, viewer, seed, margin=0.0025):
     from simulation.environment import SimEnvironment, SimCamera
@@ -367,6 +516,11 @@ def run_sim(n_episodes, viewer, seed, margin=0.0025):
         def key_callback(keycode):
             robot = viewer_robot_ref["robot"]
             if keycode == ord("R"):
+                if (
+                    viewer_state.get("generating", False)
+                    or viewer_state.get("regenerate", False)
+                ):
+                    return
                 viewer_state["requested_cube_count"] = 15
                 viewer_state["regenerate"] = True
                 viewer_state["regenerate_source"] = "keyboard R"
@@ -427,6 +581,18 @@ def run_sim(n_episodes, viewer, seed, margin=0.0025):
         viewer_runtime[2]["robot"] = robot
 
     pnp = build_controller(robot, SimCamera(env), chain)
+    pnp.det.zone_thresh = 20000
+
+    # Validated VX500 observation poses (joint angles in radians).
+    pnp.q_spawn_observe = np.radians([
+        203.6388, -2.3785, -43.7257,
+        -43.8952, 89.9999, 203.6389
+    ])
+
+    pnp.q_classifier_observe = np.radians([
+        22.8794, -4.8256, -41.0086,
+        -44.1650, 90.0000, 202.8794
+    ])
     pnp.q_observe = sol.q
     pnp.ik.is_valid = env.config_collision_free
     pnp.safety.collision_fn = env.config_collision_free
@@ -478,8 +644,6 @@ def run_sim(n_episodes, viewer, seed, margin=0.0025):
 
             mujoco.mj_forward(env.model, env.data)
 
-            if viewer_runtime is not None:
-                viewer_runtime[0].sync()
 
             # Validate a complete sequential removal order, not simultaneous access.
             pnp._plan_place = lambda target_xy, q_start, **kwargs: (None, None, None)
@@ -579,8 +743,6 @@ def run_sim(n_episodes, viewer, seed, margin=0.0025):
             env.data.ctrl[:] = saved_ctrl
             mujoco.mj_forward(env.model, env.data)
 
-            if viewer_runtime is not None:
-                viewer_runtime[0].sync()
 
             print(
                 f"[Layout validator] Tried {checked_cubes} pick plans; removed "
@@ -659,3 +821,7 @@ if __name__ == "__main__":
     ap.add_argument("--ip", default="192.168.5.1")
     a = ap.parse_args()
     run_sim(a.episodes, a.viewer, a.seed, a.margin) if a.mode == "sim" else run_real(a.ip, 0.1)
+
+
+
+

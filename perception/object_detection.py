@@ -1,4 +1,4 @@
-"""Multi-color cube and target floor-zone detection + ray-plane localisation."""
+﻿"""Multi-color cube and target floor-zone detection + ray-plane localisation."""
 from dataclasses import dataclass
 import numpy as np
 import cv2
@@ -58,7 +58,103 @@ class CubeDetector:
         for color_name in COLOR_HSV_RANGES:
             mask = self.color_mask(hsv, color_name)
             cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-            for c in cnts:
+            # Separate merged cube contours without changing normal detections.
+            separated = []
+
+            for contour in cnts:
+                area = cv2.contourArea(contour)
+
+                if area < self.min_area or area >= self.zone_thresh:
+                    separated.append(contour)
+                    continue
+
+                (u, v), (w, h), _ = cv2.minAreaRect(contour)
+
+                # Estimate the projected physical cube size.
+                top = pixel_to_base_on_plane(
+                    (u, v), intr, T_base_cam, top_z
+                )
+                px = pixel_to_base_on_plane(
+                    (u + 1, v), intr, T_base_cam, top_z
+                )
+                py = pixel_to_base_on_plane(
+                    (u, v + 1), intr, T_base_cam, top_z
+                )
+
+                sx = np.linalg.norm(px[:2] - top[:2])
+                sy = np.linalg.norm(py[:2] - top[:2])
+
+                if sx < 1e-9 or sy < 1e-9:
+                    separated.append(contour)
+                    continue
+
+                expected_area = self.size ** 2 / (sx * sy)
+                expected_side = np.sqrt(expected_area)
+
+                if area < 1.8 * expected_area:
+                    separated.append(contour)
+                    continue
+
+                # Restrict additional filtering to this merged contour.
+                region = np.zeros_like(mask)
+                cv2.drawContours(
+                    region, [contour], -1, 255, cv2.FILLED
+                )
+                region = cv2.bitwise_and(region, mask)
+
+                accepted = None
+
+                for brightness in (80, 100, 120, 140, 160, 180, 200):
+                    bright = cv2.inRange(
+                        hsv[:, :, 2], brightness, 255
+                    )
+                    candidate_mask = cv2.bitwise_and(region, bright)
+
+                    parts, _ = cv2.findContours(
+                        candidate_mask,
+                        cv2.RETR_EXTERNAL,
+                        cv2.CHAIN_APPROX_NONE,
+                    )
+
+                    valid = []
+
+                    for part in parts:
+                        part_area = cv2.contourArea(part)
+                        _, (pw, ph), _ = cv2.minAreaRect(part)
+
+                        if not (
+                            0.55 * expected_area
+                            <= part_area
+                            <= 1.45 * expected_area
+                        ):
+                            continue
+
+                        if not (
+                            0.70 * expected_side
+                            <= min(pw, ph)
+                            and max(pw, ph)
+                            <= 1.35 * expected_side
+                        ):
+                            continue
+
+                        valid.append(part)
+
+                    if len(valid) >= 2:
+                        accepted = valid
+                        break
+
+                if accepted is not None:
+                    separated.extend(accepted)
+                    print(
+                        f"[VISION SPLIT] {color_name}: "
+                        f"area={area:.0f}px -> "
+                        f"{len(accepted)} individual cubes",
+                        flush=True,
+                    )
+                else:
+                    separated.append(contour)
+
+            for c in separated:
                 area = cv2.contourArea(c)
                 if area < self.min_area:
                     continue
@@ -79,3 +175,4 @@ class CubeDetector:
     def detect(self, rgb, intr, T_base_cam):
         cubes, _ = self.detect_all(rgb, intr, T_base_cam)
         return cubes
+

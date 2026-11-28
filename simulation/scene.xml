@@ -12,7 +12,7 @@
     <geom name="floor" type="plane" size="2 2 0.1" pos="0 0 -0.04" rgba="0.30 0.30 0.33 1"/>
     <geom name="table_geom" type="box" size="0.80 0.25 0.02" pos="0 0 -0.02" rgba="0.82 0.82 0.80 1"
           friction="1 0.005 0.0001"/>
-    <camera name="vx500_cam" pos="0 0 1.30" fovy="54" resolution="1280 960"/>
+    <camera name="overhead_cam" pos="0 0 1.30" fovy="54" resolution="1280 960"/>
 
     <!-- Randomly movable colored floor target pads (120x120 mm, mocap bodies, no collision) -->
     <body name="zone_red" mocap="true" pos="6.0 6.0 -0.05">

@@ -12,7 +12,21 @@
 <mesh name="ag95_rod" file="ag95_rod_Link.STL" scale="0.001 0.001 0.001" />
 <mesh name="ag95_prox" file="ag95_proximal_phalanx_Link.STL" scale="0.001 0.001 0.001" />
 <mesh name="ag95_distal" file="ag95_distal_phalanx_Link.STL" scale="0.001 0.001 0.001" />
-    </asset>
+        <mesh name="vx500_part_01" file="vx500_part_01.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_02" file="vx500_part_02.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_03" file="vx500_part_03.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_04" file="vx500_part_04.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_05" file="vx500_part_05.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_06" file="vx500_part_06.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_07" file="vx500_part_07.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_08" file="vx500_part_08.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_09" file="vx500_part_09.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_10" file="vx500_part_10.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_11" file="vx500_part_11.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_12" file="vx500_part_12.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_13" file="vx500_part_13.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="vx500_part_14" file="vx500_part_14.stl" scale="0.001 0.001 0.001"/>
+</asset>
 
   <worldbody>
     <body name="base_link" gravcomp="1">
@@ -49,7 +63,29 @@
                   <joint name="joint6" range="-6.28 6.28" actuatorfrcrange="-100 100" armature="0.1" />
                   <geom quat="1 0 0 0" type="mesh" contype="0" conaffinity="0" group="1" density="0" mesh="cr3_J6" />
                   <geom quat="1 0 0 0" type="mesh" mesh="cr3_J6" />
-                <body name="ag95" pos="0 0 0" quat="-0.034867472 0.005908273 -0.022372414 0.999124029">
+                <body name="vx500_assembly" pos="0.095452 0.137858 0.05008" quat="0.5 -0.5 0.5 0.5">
+    <camera name="vx500_cam"
+            pos="-0.013 0.095452 -0.057858"
+            xyaxes="0 1 0 0 0 1"
+            fovy="54"
+            resolution="1280 960"/>
+
+    <geom name="vx500_part_01_visual" type="mesh" mesh="vx500_part_01" rgba="0.88 0.88 0.85 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_02_visual" type="mesh" mesh="vx500_part_02" rgba="0.08 0.08 0.09 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_03_visual" type="mesh" mesh="vx500_part_03" rgba="0.08 0.08 0.09 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_04_visual" type="mesh" mesh="vx500_part_04" rgba="0.35 0.35 0.37 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_05_visual" type="mesh" mesh="vx500_part_05" rgba="0.35 0.35 0.37 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_06_visual" type="mesh" mesh="vx500_part_06" rgba="0.35 0.35 0.37 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_07_visual" type="mesh" mesh="vx500_part_07" rgba="0.35 0.35 0.37 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_08_visual" type="mesh" mesh="vx500_part_08" rgba="0.35 0.35 0.37 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_09_visual" type="mesh" mesh="vx500_part_09" rgba="0.35 0.35 0.37 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_10_visual" type="mesh" mesh="vx500_part_10" rgba="0.35 0.35 0.37 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_11_visual" type="mesh" mesh="vx500_part_11" rgba="0.35 0.35 0.37 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_12_visual" type="mesh" mesh="vx500_part_12" rgba="0.35 0.35 0.37 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_13_visual" type="mesh" mesh="vx500_part_13" rgba="0.35 0.35 0.37 1" contype="0" conaffinity="0" density="0" group="1"/>
+    <geom name="vx500_part_14_visual" type="mesh" mesh="vx500_part_14" rgba="0.72 0.74 0.77 1" contype="0" conaffinity="0" density="0" group="1"/>
+</body>
+<body name="ag95" pos="0 0 0" quat="-0.034867472 0.005908273 -0.022372414 0.999124029">
     <inertial pos="0 0 0" mass="0.83416" fullinertia="0.0013016 0.00049972 0.001498 -6.9374e-07 5.9848e-07 2.0244e-07" />
 <geom type="mesh" mesh="ag95_base" rgba="0.10 0.10 0.11 1" contype="2" conaffinity="1" friction="1.5 0.01 0.001" />
     
